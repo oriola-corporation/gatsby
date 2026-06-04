@@ -1,0 +1,92 @@
+name: Publish package to GitHub Packages
+
+# Triggered by tags of the form <package-name>@<version>-kronan.<n>
+# Example: gatsby-core-utils@4.17.0-kronan.0
+#
+# The package is built from its workspace directory and published to GitHub
+# Packages under the @kronansapotek scope. The published name and version are
+# derived from the tag; no changes to source package.json files are committed.
+on:
+  push:
+    tags:
+      - '*@*-kronan.*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@kronansapotek'
+
+      - name: Extract and validate package name and version from tag
+        id: tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PACKAGE_NAME="${TAG%@*}"
+          VERSION="${TAG#*@}"
+
+          # Reject anything that doesn't look like a safe package name or semver
+          if ! [[ "$PACKAGE_NAME" =~ ^[a-z][a-z0-9-]*$ ]]; then
+            echo "ERROR: invalid package name in tag: $PACKAGE_NAME" >&2
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9._-]+)?$ ]]; then
+            echo "ERROR: invalid version in tag: $VERSION" >&2
+            exit 1
+          fi
+          if [ ! -d "packages/$PACKAGE_NAME" ]; then
+            echo "ERROR: no package directory found for: $PACKAGE_NAME" >&2
+            exit 1
+          fi
+
+          echo "package_name=$PACKAGE_NAME" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Publishing @kronansapotek/$PACKAGE_NAME@$VERSION"
+
+      - name: Cache yarn dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.cache/yarn
+          key: ${{ runner.os }}-yarn-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install dependencies
+        run: yarn install
+
+      # working-directory uses ${{ }} syntax intentionally: it is a YAML step
+      # property processed by Actions before being passed to the shell runner,
+      # not shell code, so there is no command-injection risk. The package name
+      # has already been validated against ^[a-z][a-z0-9-]*$ above.
+      - name: Build package
+        working-directory: packages/${{ steps.tag.outputs.package_name }}
+        run: yarn prepare
+
+      - name: Set publish name and version
+        working-directory: packages/${{ steps.tag.outputs.package_name }}
+        env:
+          PACKAGE_NAME: ${{ steps.tag.outputs.package_name }}
+          PACKAGE_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          npm pkg set \
+            name="@kronansapotek/$PACKAGE_NAME" \
+            version="$PACKAGE_VERSION" \
+            publishConfig.registry="https://npm.pkg.github.com" \
+            publishConfig.access="public"
+
+      - name: Publish
+        working-directory: packages/${{ steps.tag.outputs.package_name }}
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
